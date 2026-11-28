@@ -3227,6 +3227,72 @@ async fn normalize_preserves_named_function_call_output_without_call_id() {
 }
 
 #[tokio::test]
+async fn code_mode_notifications_survive_compaction_of_their_exec_call() {
+    let call_id = "exec-before-compaction";
+    let tool_name = codex_code_mode::PUBLIC_TOOL_NAME;
+    let mut history = create_history_with_items(vec![
+        ResponseItem::CustomToolCall {
+            id: None,
+            call_id: call_id.to_string(),
+            name: tool_name.to_string(),
+            namespace: None,
+            input: "yield_control()".to_string(),
+            status: None,
+            encrypted_content: None,
+            internal_chat_message_metadata_passthrough: None,
+        },
+        custom_tool_call_output(call_id, "Script running with cell ID cell-1\n"),
+    ]);
+    let summary = user_msg("Compacted history");
+    history.replace_compacted(
+        vec![ResponseItemEnvelope::new(summary.clone())],
+        /*reviewer_compaction_hash*/ None,
+    );
+
+    let mut notifications = ["first result", "second result"].map(|text| ResponseItemEnvelope {
+        item: ResponseItem::CustomToolCallOutput {
+            id: Some(ResponseItemId::with_suffix("ctco", text.replace(' ', "-"))),
+            call_id: call_id.to_string(),
+            name: Some(tool_name.to_string()),
+            output: FunctionCallOutputPayload::from_text(text.to_string()),
+            internal_chat_message_metadata_passthrough: None,
+        },
+        metadata: Some(CodexHarnessMetadata {
+            history_truncation_token_limit: Some(120),
+            ..Default::default()
+        }),
+    });
+    history.record_annotated_items(&mut notifications, TruncationPolicy::Tokens(10_000));
+
+    let prompt = history
+        .clone()
+        .for_prompt_annotated(&default_input_modalities(), &InlineAttachmentStore)
+        .await;
+    assert_eq!(prompt.len(), 3);
+    assert_eq!(prompt[0].item, summary);
+    for (index, text) in ["first result", "second result"].into_iter().enumerate() {
+        let projected = &prompt[index + 1];
+        assert_eq!(
+            projected.metadata,
+            history.annotated_items()[index + 1].metadata
+        );
+        assert!(matches!(
+            &projected.item,
+            ResponseItem::FunctionCallOutput {
+                id: Some(id),
+                call_id: None,
+                name: Some(name),
+                output,
+                ..
+            } if id.starts_with("fco_")
+                && name == tool_name
+                && output.body.to_text().as_deref() == Some(text)
+        ));
+    }
+    assert_ne!(prompt[1].item.id(), prompt[2].item.id());
+}
+
+#[tokio::test]
 async fn for_prompt_assigns_stable_id_to_synthetic_output_without_reordering_history() {
     let items = vec![
         ResponseItem::FunctionCall {

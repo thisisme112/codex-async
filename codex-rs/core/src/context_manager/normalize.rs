@@ -195,6 +195,7 @@ pub(crate) fn remove_orphan_outputs(items: &mut Vec<ResponseItemEnvelope>) {
     }
 
     let mut orphan_positions = Vec::new();
+    let mut detached_notifications = Vec::new();
     for (position, envelope) in items.iter().enumerate() {
         match &envelope.item {
             ResponseItem::FunctionCallOutput {
@@ -206,13 +207,33 @@ pub(crate) fn remove_orphan_outputs(items: &mut Vec<ResponseItemEnvelope>) {
                 ));
                 orphan_positions.push(position);
             }
-            ResponseItem::CustomToolCallOutput { call_id, .. }
-                if !custom_tool_call_ids.contains(call_id.as_str()) =>
-            {
-                error_or_panic(format!(
-                    "Orphan custom tool call output for call id: {call_id}"
-                ));
-                orphan_positions.push(position);
+            ResponseItem::CustomToolCallOutput {
+                id,
+                call_id,
+                name,
+                output,
+                internal_chat_message_metadata_passthrough,
+            } if !custom_tool_call_ids.contains(call_id.as_str()) => {
+                if name.as_deref() == Some(codex_code_mode::PUBLIC_TOOL_NAME) {
+                    // Notifications can arrive after compaction removes their exec call.
+                    detached_notifications.push((
+                        position,
+                        ResponseItem::FunctionCallOutput {
+                            id: synthetic_output_id("fco", id.as_deref()),
+                            call_id: None,
+                            name: name.clone(),
+                            namespace: None,
+                            output: output.clone(),
+                            internal_chat_message_metadata_passthrough:
+                                internal_chat_message_metadata_passthrough.clone(),
+                        },
+                    ));
+                } else {
+                    error_or_panic(format!(
+                        "Orphan custom tool call output for call id: {call_id}"
+                    ));
+                    orphan_positions.push(position);
+                }
             }
             ResponseItem::ToolSearchOutput {
                 call_id: Some(call_id),
@@ -224,6 +245,10 @@ pub(crate) fn remove_orphan_outputs(items: &mut Vec<ResponseItemEnvelope>) {
             }
             _ => {}
         }
+    }
+
+    for (position, notification) in detached_notifications {
+        items[position].item = notification;
     }
 
     if !orphan_positions.is_empty() {
