@@ -115,6 +115,7 @@ impl InProcessCodeModeSession {
                 global_name: normalize_code_mode_identifier(&tool.name),
                 tool_name: tool.tool_name,
                 description: tool.description,
+                signature: tool.signature,
                 kind: tool.kind,
             })
             .collect();

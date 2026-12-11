@@ -144,6 +144,7 @@ impl GrpcHostState {
         events
             .try_send(Ok(proto::SessionEvent {
                 event: Some(proto::session_event::Event::Opened(proto::SessionOpened {
+                    supports_tool_catalog_signature: true,
                     session_id: id.to_string(),
                     completion_ready,
                     supports_catalog_revision: true,

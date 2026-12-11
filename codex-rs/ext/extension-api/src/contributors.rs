@@ -10,7 +10,6 @@ use codex_exec_server_protocol::ExecutorCapabilityDiscoveryV2Snapshot;
 use codex_protocol::capabilities::SelectedCapabilityRoot;
 use codex_protocol::items::TurnItem;
 use codex_protocol::protocol::TokenUsageInfo;
-use codex_tools::ToolCall;
 use codex_tools::ToolExecutor;
 
 use crate::ExtensionData;
@@ -55,6 +54,7 @@ pub use tool_lifecycle::CommandStartInput;
 pub use tool_lifecycle::McpToolContext;
 pub use tool_lifecycle::McpToolResultInput;
 pub use tool_lifecycle::McpToolSource;
+pub use tool_lifecycle::NativeRealtimeOrigin;
 pub use tool_lifecycle::ToolCallOutcome;
 pub use tool_lifecycle::ToolFinishInput;
 pub use tool_lifecycle::ToolLifecycleFuture;
@@ -99,8 +99,11 @@ pub trait McpServerContributor<C: Sync>: Send + Sync {
         context: McpServerContributionContext<'a, C>,
     ) -> ExtensionFuture<'a, Vec<McpServerContribution>>;
 
-    /// Reads canonical hosted-plugin IDs from published state without discovery or MCP I/O.
-    fn hosted_plugin_ids(&self, _context: McpServerContributionContext<'_, C>) -> Vec<String> {
+    /// Reads (remote ID, display name) pairs from published state without discovery or MCP I/O.
+    fn hosted_plugins(
+        &self,
+        _context: McpServerContributionContext<'_, C>,
+    ) -> Vec<(String, String)> {
         Vec::new()
     }
 
@@ -124,16 +127,24 @@ pub trait McpServerContributor<C: Sync>: Send + Sync {
 /// fragment: thread/session context for stable inputs, and turn context for
 /// fragments that depend on turn-local host state.
 pub trait ContextContributor: Send + Sync {
-    /// Returns thread-scoped context using the supplied extension state.
+    /// Identifies the implementation in telemetry. Keep the name independent of instance data.
+    fn trace_name(&self) -> &'static str {
+        std::any::type_name::<Self>()
+    }
+
+    /// Contributes thread context when building a fresh window, including after compaction.
+    /// Use the prepared step for decisions that must agree with its tools and World State.
     fn contribute_thread_context<'a>(
         &'a self,
         session_store: &'a ExtensionData,
         thread_store: &'a ExtensionData,
+        step_store: &'a ExtensionData,
     ) -> ExtensionFuture<'a, Vec<PromptFragment>> {
         Box::pin(async move {
             let _self = self;
             let _session_store = session_store;
             let _thread_store = thread_store;
+            let _step_store = step_store;
             Vec::new()
         })
     }
@@ -417,6 +428,11 @@ pub struct StepPreparationInput<'a> {
 
 /// Extension contribution that exposes native tools owned by a feature.
 pub trait ToolContributor: Send + Sync {
+    /// Identifies the concrete contributor in traces, without any per-instance data.
+    fn trace_name(&self) -> &'static str {
+        std::any::type_name::<Self>()
+    }
+
     /// Prepares step state once, before tools are built and without rendering.
     /// Never publish partial state; discovery failures may report warnings.
     fn prepare_for_step<'a>(&'a self, _input: StepPreparationInput<'a>) -> ExtensionFuture<'a, ()> {
@@ -429,7 +445,7 @@ pub trait ToolContributor: Send + Sync {
         &self,
         _session_store: &ExtensionData,
         _thread_store: &ExtensionData,
-    ) -> Vec<Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>>> {
+    ) -> Vec<Arc<dyn ToolExecutor>> {
         Vec::new()
     }
 
@@ -439,7 +455,7 @@ pub trait ToolContributor: Send + Sync {
         session_store: &ExtensionData,
         thread_store: &ExtensionData,
         _step_store: &ExtensionData,
-    ) -> Vec<Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>>> {
+    ) -> Vec<Arc<dyn ToolExecutor>> {
         self.tools(session_store, thread_store)
     }
 }
@@ -481,6 +497,19 @@ pub trait ToolLifecycleContributor: Send + Sync {
         None
     }
 
+    /// Contributes to a single entry selected by the host inside the turn's MCP request metadata.
+    /// The host supplies the issuing step and the exact destination. Only one contributor may
+    /// provide the entry. An error prevents the call from being sent.
+    fn mcp_tool_request_meta_entry(
+        &self,
+        _step_store: &ExtensionData,
+        _mcp_tool: &McpToolContext,
+        _key: &str,
+        _incoming: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<Option<serde_json::Map<String, serde_json::Value>>, String> {
+        Ok(None)
+    }
+
     /// Runs before the MCP result is sent to the client and model.
     fn on_mcp_tool_result<'a>(&'a self, _input: McpToolResultInput<'a>) -> ToolLifecycleFuture<'a> {
         Box::pin(std::future::ready(()))
@@ -499,7 +528,7 @@ pub trait ToolLifecycleContributor: Send + Sync {
     fn on_tool_timing(&self, _input: ToolTimingInput<'_>) {}
 
     /// Observe the exec that yielded a cell and the wait that collected its terminal result
-    /// or found the cell unavailable.
+    /// or found the cell unavailable. An uncollected closure reports the original exec.
     /// `call_id` identifies that dispatch. `cell_id` stays the same across waits.
     fn on_code_mode_cell_timing(
         &self,

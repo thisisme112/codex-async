@@ -1,13 +1,12 @@
-//! Reviewer tools for listing and changing the caller's live channel subscriptions.
+//! Reviewer tools for listing and changing the caller's channel subscriptions.
 
-use crate::inbox::ActorInbox;
+use crate::LiveRetrievalBinding;
 use codex_message_board::MAX_TOOL_ARGUMENT_KIB;
 use codex_message_board::MAX_TOOL_RESPONSE_BYTES;
 use codex_message_board::MessageBoardTool;
 use codex_message_board::Page;
 use codex_message_board::PageRequest;
 use codex_message_board::SubscriptionChange;
-use codex_protocol::AgentPath;
 use codex_tools::FunctionCallError;
 use codex_tools::JsonToolOutput;
 use codex_tools::ResponsesApiNamespace;
@@ -50,7 +49,7 @@ const TOOLS: [(&str, &str, Operation); 3] = [
     ),
     (
         "subscribe",
-        "Subscribe yourself to new evidence by exact channel name, even before the channel exists. Search or read earlier posts separately.",
+        "Subscribe yourself to new evidence by exact channel name, even before the channel exists. A new subscription returns the channel's description when available, a cumulative summary of earlier messages. Search or read earlier posts for missing details.",
         Operation::Change(SubscriptionChange::Subscribe),
     ),
     (
@@ -65,19 +64,17 @@ pub(super) fn names() -> impl Iterator<Item = &'static str> {
 }
 
 struct SubscriptionTool {
-    inbox: Arc<ActorInbox>,
-    path: AgentPath,
+    binding: LiveRetrievalBinding,
     operation: Operation,
     name: ToolName,
     spec: ToolSpec,
 }
 
 pub(super) fn tools(
-    inbox: &Arc<ActorInbox>,
-    path: &AgentPath,
+    binding: &LiveRetrievalBinding,
     namespace: &str,
     namespace_description: &str,
-) -> impl Iterator<Item = Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>>> {
+) -> impl Iterator<Item = Arc<dyn ToolExecutor>> {
     TOOLS
         .into_iter()
         .map(move |(name, description, operation)| {
@@ -106,16 +103,15 @@ pub(super) fn tools(
                 tools: vec![ResponsesApiNamespaceTool::Function(function)],
             });
             Arc::new(SubscriptionTool {
-                inbox: Arc::clone(inbox),
-                path: path.clone(),
+                binding: binding.clone(),
                 operation,
                 name,
                 spec,
-            }) as Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>>
+            }) as Arc<dyn ToolExecutor>
         })
 }
 
-impl<'call> ToolExecutor<ToolCall<'call>> for SubscriptionTool {
+impl ToolExecutor for SubscriptionTool {
     fn tool_name(&self) -> ToolName {
         self.name.clone()
     }
@@ -128,10 +124,7 @@ impl<'call> ToolExecutor<ToolCall<'call>> for SubscriptionTool {
         matches!(self.operation, Operation::List)
     }
 
-    fn handle<'a>(&'a self, call: ToolCall<'call>) -> ToolExecutorFuture<'a>
-    where
-        'call: 'a,
-    {
+    fn handle<'a>(&'a self, call: ToolCall<'a>) -> ToolExecutorFuture<'a> {
         Box::pin(async move {
             let raw = call.function_arguments()?;
             if raw.len() > MAX_TOOL_ARGUMENT_KIB * 1024 {
@@ -166,7 +159,7 @@ impl SubscriptionTool {
         };
         loop {
             let page = self
-                .inbox
+                .binding
                 .subscribed_channels(&request)
                 .map_err(list_error)?;
             if serde_json::to_vec(&page).map_err(list_error)?.len() <= budget {
@@ -190,7 +183,7 @@ impl SubscriptionTool {
         let response = json!({
             "channel_name": channel_name,
             "thread_id": null,
-            "target_agent": self.path,
+            "target_agent": self.binding.path,
             "enabled": change == SubscriptionChange::Subscribe,
         });
         if response.to_string().len() > budget {
@@ -198,10 +191,33 @@ impl SubscriptionTool {
                 "subscription response exceeds the tool-output budget".into(),
             ));
         }
-        self.inbox
-            .set_subscription(channel_name, change)
+        let added = self
+            .binding
+            .set_subscription(channel_name.clone(), change)
             .await
             .map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?;
+        if !added {
+            return Ok(response);
+        }
+        // Both live reviewers and forks get a description on a new subscription.
+        let actor = self.binding.inbox.actor;
+        let description = self
+            .binding
+            .board
+            .channel_description(actor, &channel_name)
+            .await
+            .unwrap_or_else(|_| {
+                tracing::debug!(%actor, "Guardian channel description lookup failed");
+                None
+            });
+        if let Some(description) = description.filter(|text| !text.trim().is_empty()) {
+            let mut with_description = response.clone();
+            with_description["description"] = Value::String(description);
+            if with_description.to_string().len() <= budget {
+                with_description.sort_all_objects();
+                return Ok(with_description);
+            }
+        }
         Ok(response)
     }
 }

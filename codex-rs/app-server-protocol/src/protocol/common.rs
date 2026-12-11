@@ -216,6 +216,9 @@ macro_rules! serialization_scope_expr {
 /// `response` types. Also generates a `export_client_responses()` function to
 /// export all response types to TypeScript.
 macro_rules! client_request_definitions {
+    // A history page can reuse its original Vec. Its public schema always describes one array.
+    (@schema $response:ty) => { $response };
+    (@schema $response:ty, $schema:ty) => { $schema };
     (
         $(
             $(#[experimental($reason:expr)])?
@@ -226,6 +229,7 @@ macro_rules! client_request_definitions {
                 serialization: $serialization:ident $( ( $($serialization_args:tt)* ) )?,
                 $(manual_payload_conversion: $manual_payload_conversion:ident,)?
                 response: $response:ty,
+                $(stable_schema: $stable_schema:ty, experimental_schema: $experimental_schema:ty,)?
             }
         ),* $(,)?
     ) => {
@@ -433,17 +437,26 @@ macro_rules! client_request_definitions {
         #[cfg(test)]
         pub fn export_client_responses(
             out_dir: &::std::path::Path,
+            experimental_api: bool,
         ) -> ::std::result::Result<(), ::ts_rs::ExportError> {
             $(
-                <$response as ::ts_rs::TS>::export_all_to(out_dir)?;
+                $(if !experimental_api {
+                    <$stable_schema as ::ts_rs::TS>::export_all_to(out_dir)?;
+                } else)? {
+                    <client_request_definitions!(@schema $response $(, $experimental_schema)?) as ::ts_rs::TS>::export_all_to(out_dir)?;
+                }
             )*
             Ok(())
         }
 
         #[cfg(test)]
-        pub(crate) fn visit_client_response_types(v: &mut impl ::ts_rs::TypeVisitor) {
+        pub(crate) fn visit_client_response_types(v: &mut impl ::ts_rs::TypeVisitor, experimental_api: bool) {
             $(
-                v.visit::<$response>();
+                $(if !experimental_api {
+                    v.visit::<$stable_schema>();
+                } else)? {
+                    v.visit::<client_request_definitions!(@schema $response $(, $experimental_schema)?)>();
+                }
             )*
         }
 
@@ -451,10 +464,17 @@ macro_rules! client_request_definitions {
         #[allow(clippy::vec_init_then_push)]
         pub fn export_client_response_schemas(
             out_dir: &::std::path::Path,
+            experimental_api: bool,
         ) -> ::anyhow::Result<Vec<GeneratedSchema>> {
             let mut schemas = Vec::new();
             $(
-                schemas.push(write_json_schema::<$response>(out_dir, stringify!($response))?);
+                // The stable type names the public schema in both export sets.
+                let name = [$(stringify!($stable_schema),)? stringify!($response)][0];
+                schemas.push($(if !experimental_api {
+                    write_json_schema::<$stable_schema>(out_dir, name)?
+                } else)? {
+                    write_json_schema::<client_request_definitions!(@schema $response $(, $experimental_schema)?)>(out_dir, name)?
+                });
             )*
             Ok(schemas)
         }
@@ -618,6 +638,7 @@ client_request_definitions! {
     },
     ThreadDelete => "thread/delete" {
         params: v2::ThreadDeleteParams,
+        inspect_params: true,
         serialization: thread_id(params.thread_id),
         response: v2::ThreadDeleteResponse,
     },
@@ -737,6 +758,13 @@ client_request_definitions! {
         params: v2::ThreadSectionMoveParams,
         serialization: thread_id(params.thread_id),
         response: v2::ThreadSectionMoveResponse,
+    },
+    #[experimental("thread/environment/attach")]
+    /// Add a prepared environment to a thread with an active turn (stdio host only).
+    ThreadEnvironmentAttach => "thread/environment/attach" {
+        params: v2::ThreadEnvironmentAttachParams,
+        serialization: thread_id(params.thread_id),
+        response: v2::ThreadEnvironmentAttachResponse,
     },
     #[experimental("thread/settings/update")]
     ThreadSettingsUpdate => "thread/settings/update" {
@@ -941,16 +969,27 @@ client_request_definitions! {
     },
     ThreadTurnsList => "thread/turns/list" {
         params: v2::ThreadTurnsListParams,
+        inspect_params: true,
         // Explicitly concurrent: this primarily reads append-only rollout storage.
         serialization: None,
-        response: v2::ThreadTurnsListResponse,
+        response: v2::ThreadTurnsListPage<v2::ThreadTurnRows>,
+        stable_schema: v2::ThreadTurnsListResponse,
+        experimental_schema: v2::ThreadTurnsListPage<Vec<v2::ThreadListTurn>>,
+    },
+    #[experimental("thread/metadata/list")]
+    ThreadMetadataList => "thread/metadata/list" {
+        params: v2::ThreadMetadataListParams,
+        serialization: None,
+        response: v2::ThreadMetadataListResponse,
     },
     ThreadItemsList => "thread/items/list" {
         params: v2::ThreadItemsListParams,
         inspect_params: true,
         // Explicitly concurrent: this primarily reads append-only rollout storage.
         serialization: None,
-        response: v2::ThreadItemsListResponse,
+        response: v2::ThreadItemsListPage<v2::ThreadItemRows>,
+        stable_schema: v2::ThreadItemsListResponse,
+        experimental_schema: v2::ThreadItemsListPage<Vec<v2::ThreadListEntry>>,
     },
     #[experimental("thread/items/read")]
     ThreadItemsRead => "thread/items/read" {
@@ -958,6 +997,12 @@ client_request_definitions! {
         // Explicitly concurrent: this primarily reads append-only rollout storage.
         serialization: None,
         response: v2::ThreadItemsReadResponse,
+    },
+    #[experimental("thread/images/read")]
+    ThreadImageRead => "thread/images/read" {
+        params: v2::ThreadImageReadParams,
+        serialization: None,
+        response: v2::ThreadImageReadResponse,
     },
     #[experimental("thread/guardianReview")]
     /// Assess a supplied tool call against an idle thread's history without executing it.
@@ -1095,6 +1140,12 @@ client_request_definitions! {
         params: v2::FsCreateDirectoryParams,
         serialization: None,
         response: v2::FsCreateDirectoryResponse,
+    },
+    #[experimental("fs/createUniqueDirectory")]
+    FsCreateUniqueDirectory => "fs/createUniqueDirectory" {
+        params: v2::FsCreateUniqueDirectoryParams,
+        serialization: None,
+        response: v2::FsCreateUniqueDirectoryResponse,
     },
     FsGetMetadata => "fs/getMetadata" {
         params: v2::FsGetMetadataParams,
@@ -1449,6 +1500,13 @@ client_request_definitions! {
         response: v2::CancelLoginAccountResponse,
     },
 
+    #[experimental("accountSession/add")]
+    AccountSessionsAdd => "accountSession/add" {
+        params: v2::AccountSessionsAddParams,
+        serialization: global("account-auth"),
+        response: v2::AccountSessionsAddResponse,
+    },
+
     #[experimental("accountSession/list")]
     AccountSessionsList => "accountSession/list" {
         params: v2::AccountSessionsListParams,
@@ -1497,7 +1555,7 @@ client_request_definitions! {
 
     #[experimental("account/voiceSettings/read")]
     AccountVoiceSettingsRead => "account/voiceSettings/read" {
-        params: #[ts(type = "undefined")] #[serde(skip_serializing_if = "Option::is_none")] Option<()>,
+        params: #[ts(optional, as = "Option<v2::AccountVoiceSettingsReadParams>")] #[serde(default, skip_serializing_if = "Option::is_none")] v2::NullableAccountVoiceSettingsReadParams,
         serialization: None,
         response: v2::AccountVoiceSettingsReadResponse,
     },
@@ -2129,6 +2187,8 @@ server_notification_definitions! {
     #[experimental("thread/settings/updated")]
     ThreadSettingsUpdated => "thread/settings/updated" (v2::ThreadSettingsUpdatedNotification),
     ThreadTokenUsageUpdated => "thread/tokenUsage/updated" (v2::ThreadTokenUsageUpdatedNotification),
+    #[experimental("thread/sample/textDelta")]
+    ThreadSampleTextDelta => "thread/sample/textDelta" (v2::ThreadSampleTextDeltaNotification),
     TurnStarted => "turn/started" (v2::TurnStartedNotification),
     HookStarted => "hook/started" (v2::HookStartedNotification),
     TurnCompleted => "turn/completed" (v2::TurnCompletedNotification),
@@ -2827,6 +2887,7 @@ mod tests {
             request_id: request_id(),
             params: v2::ThreadTurnsListParams {
                 thread_id: "thread-1".to_string(),
+                defer_images: false,
                 cursor: None,
                 limit: None,
                 sort_direction: None,
@@ -2839,6 +2900,7 @@ mod tests {
             request_id: request_id(),
             params: v2::ThreadItemsListParams {
                 thread_id: "thread-1".to_string(),
+                defer_images: false,
                 turn_id: None,
                 cursor: None,
                 limit: None,

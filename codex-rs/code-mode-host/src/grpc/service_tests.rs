@@ -122,6 +122,7 @@ pub(super) fn tool(name: &str) -> proto::ToolDefinition {
         }),
         description: String::new(),
         kind: proto::ToolKind::Function as i32,
+        signature: None,
         input_schema_json: None,
         output_schema_json: None,
     }

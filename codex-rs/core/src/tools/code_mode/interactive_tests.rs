@@ -57,13 +57,15 @@ async fn idle_prompt_defers_registration_and_keeps_response_owner() {
     session.spawn_task(turn.clone(), Vec::new(), HeldTurn).await;
     session.services.code_mode_service.completions.activity();
     assert!(futures::poll!(&mut future).is_pending());
-    while !matches!(rx.recv().await.unwrap().msg, EventMsg::RequestUserInput(_)) {}
+    let reply_id = loop {
+        if let EventMsg::RequestUserInput(prompt) = rx.recv().await.unwrap().msg {
+            break prompt.reply_id.unwrap();
+        }
+    };
     let response = RequestUserInputResponse {
         answers: Default::default(),
     };
-    session
-        .notify_user_input_response(&turn.sub_id, response.clone())
-        .await;
+    session.answer_question(reply_id, response.clone()).await;
     assert_eq!(future.await.unwrap(), response);
     assert!(!*session.subscribe_elicitation_pause_state().borrow());
     session

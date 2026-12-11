@@ -52,7 +52,7 @@ use uuid::Uuid;
 /// The board's host continues to handle notifications; this service adds no
 /// Core delivery, lifecycle registration, or MCP push notifications.
 pub struct MessageBoardMcpServer {
-    tools: Vec<Arc<dyn for<'call> ToolExecutor<ToolCall<'call>>>>,
+    tools: Vec<Arc<dyn ToolExecutor>>,
     invocation_scope: String,
 }
 
@@ -139,9 +139,11 @@ impl ServerHandler for MessageBoardMcpServer {
                 result.is_error = Some(!output.success_for_logging());
                 result
             }
-            Err(FunctionCallError::RespondToModel(message)) => {
-                CallToolResult::error(vec![ContentBlock::text(message)])
-            }
+            Err(
+                FunctionCallError::RespondToModel(message)
+                | FunctionCallError::FailedBeforeExecution(message)
+                | FunctionCallError::Blocked(message),
+            ) => CallToolResult::error(vec![ContentBlock::text(message)]),
             Err(FunctionCallError::Fatal(_)) => {
                 return Err(ErrorData::internal_error(
                     "Message-board tool failed",

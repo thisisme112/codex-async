@@ -101,7 +101,7 @@ if [[ "$SUITE" == all || "$SUITE" == runtime ]]; then
   just test -p codex-code-mode-host --test completion_ready --cargo-profile dev-small -j 1
 fi
 if [[ "$SUITE" == all || "$SUITE" == core ]]; then
-  just test -p codex-core --lib --cargo-profile dev-small -j 1 -E 'test(tools::code_mode) | test(tools::context) | test(tools::handlers::unified_exec::tests) | test(tools::handlers::shell_spec::tests) | test(tools::network_approval) | test(unified_exec::) | test(session::completion_withdrawal)'
+  just test -p codex-core --lib --cargo-profile dev-small -j 1 -E 'test(tools::code_mode) | test(tools::context) | test(tools::handlers::unified_exec::tests) | test(tools::handlers::shell_spec::tests) | test(tools::network_approval) | test(unified_exec::) | test(session::completion_withdrawal) | test(code_mode_notifications_survive_compaction_of_their_exec_call)'
 fi
 if [[ "$SUITE" == all || "$SUITE" == core || "$SUITE" == async ]]; then
   just test -p codex-core --test async_completion --cargo-profile dev-small -j 1

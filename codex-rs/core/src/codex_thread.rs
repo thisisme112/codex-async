@@ -26,12 +26,14 @@ use codex_exec_server::SelectedCapabilityRootsStatus;
 use codex_extension_api::ConversationHistorySnapshot;
 use codex_extension_api::ThreadIdleCause;
 use codex_features::Feature;
+use codex_history::HistoryInitialization;
 use codex_history::RolloutItem;
 use codex_models_manager::ModelsManagerConfig;
 use codex_otel::SessionTelemetry;
 use codex_otel::current_span_w3c_trace_context;
 use codex_protocol::RequestCountry;
 use codex_protocol::ThreadId;
+use codex_protocol::ToolName;
 use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::config_types::CollaborationMode;
 use codex_protocol::config_types::Personality;
@@ -173,19 +175,25 @@ impl ThreadConfigSnapshot {
         &self.environments.environments
     }
 
-    /// Whether the primary environment has resolved configuration, if one is selected.
-    pub fn is_primary_environment_configured(&self) -> bool {
-        self.environment_selections()
-            .first()
-            .is_none_or(|selection| {
-                matches!(
-                    selection.config,
-                    EnvironmentConfigState::FromThread | EnvironmentConfigState::Ready(_)
-                )
-            })
+    /// Whether every selected environment has resolved configuration.
+    pub fn are_environments_configured(&self) -> bool {
+        self.environment_selections().iter().all(|selection| {
+            matches!(
+                selection.config,
+                EnvironmentConfigState::FromThread | EnvironmentConfigState::Ready(_)
+            )
+        })
     }
 
     pub fn sandbox_policy(&self) -> SandboxPolicy {
+        if let [environment] = self.environment_selections()
+            && environment.environment_id != codex_exec_server::LOCAL_ENVIRONMENT_ID
+        {
+            return codex_protocol::permissions::remote_compatibility_sandbox_policy(
+                &self.permission_profile,
+                self.cwd().as_path(),
+            );
+        }
         codex_sandboxing::compatibility_sandbox_policy_for_permission_profile(
             &self.permission_profile,
             self.cwd().as_path(),
@@ -360,6 +368,13 @@ impl CodexThread {
         self.submit_with_trace(op, /*trace*/ None).await
     }
 
+    /// Interrupt this V3 worker and wait for its execution slot to be released.
+    /// The thread can accept subsequent messages. Call from outside the worker's own tool.
+    pub async fn stop_worker(&self) -> CodexResult<()> {
+        self.session.ensure_stoppable_worker(&self.session_source)?;
+        self.io.stop_worker().await
+    }
+
     /// Returns the source used for registration and agent-reference resolution.
     /// Internal runtimes can have a different source in their captured session settings.
     pub fn session_source(&self) -> &SessionSource {
@@ -447,6 +462,12 @@ impl CodexThread {
         invocation: &crate::ToolInvocationContext,
     ) -> Result<crate::PreparedChildContext, crate::ThreadSpawnError> {
         crate::agent::host::prepare(self, invocation).await
+    }
+
+    /// The tool allowlist captured at startup, for hosts starting a child thread.
+    /// `None` leaves tool selection unrestricted by this policy. An empty list allows no tools.
+    pub fn allowed_tools(&self) -> Option<&[ToolName]> {
+        self.session.tool_policy.allowed_tools.as_deref()
     }
 
     /// Returns extension-owned data attached to this thread runtime.
@@ -734,7 +755,7 @@ impl CodexThread {
     /// Starts a new internal continuation turn when idle, including in Plan mode.
     /// Rejects if a newer task has started, even if it has already finished.
     /// Supply an internal response item, or empty input to wake on a result already
-    /// saved in history. An empty wake inherits the preceding turn's attribution
+    /// saved in history. An empty wake inherits the preceding turn's lineage
     /// and adds no message or user authorization.
     pub async fn continue_turn_if_idle(
         &self,
@@ -805,6 +826,9 @@ impl CodexThread {
 
     /// Stops the active unfinished root turn without recording TurnAborted or
     /// TurnComplete, so another worker can recover its original turn ID.
+    ///
+    /// A hosted turn can return `UnsupportedTask` while startup or input recording
+    /// is in progress. It keeps running and the host can retry suspension.
     ///
     /// After stopping the root turn, fences new starts and initiates shutdown of all sessions
     /// sharing its local agent runtime. Descendant turns are interrupted and are not automatically
@@ -1237,31 +1261,33 @@ impl CodexThread {
         Ok(())
     }
 
-    /// Review the supplied tool call without executing it.
-    pub async fn guardian_review(
+    /// Assess a recorded call using the reviewer selected by the host.
+    pub async fn review_recorded_call(
         &self,
         tool_call: &ResponseItem,
-        cancellation: &CancellationToken,
-    ) -> CodexResult<crate::guardian_review::GuardianReviewResult> {
-        self.guardian_review_with_root_evidence(
-            tool_call,
-            /*root_evidence*/ None,
-            cancellation,
-        )
-        .await
-    }
-
-    /// Use the supplied parent evidence only for this review of the injected history.
-    pub async fn guardian_review_with_root_evidence(
-        &self,
-        tool_call: &ResponseItem,
-        root_evidence: Option<codex_app_server_protocol::GuardianRootEvidence>,
+        mode: crate::guardian_review::RecordedReviewMode,
         cancellation: &CancellationToken,
     ) -> CodexResult<crate::guardian_review::GuardianReviewResult> {
         if self.session.active_turn.lock().await.is_some() {
             return Err(CodexErr::InvalidRequest("thread has an active turn".into()));
         }
-        if root_evidence.is_some()
+        if matches!(
+            mode,
+            crate::guardian_review::RecordedReviewMode::Attached(_)
+        ) {
+            // On resume or fork, evidence intake starts at the existing history tail.
+            let (config, initialization, history_mode) = self.session.thread_ready_config().await;
+            if !matches!(initialization, HistoryInitialization::New)
+                || self.session_source().is_non_root_agent()
+                || config.ephemeral
+                || history_mode != ThreadHistoryMode::Paginated
+            {
+                return Err(CodexErr::InvalidRequest(
+                    "Guardian V3 recorded review requires a fresh, non-ephemeral root thread with paginated history".into(),
+                ));
+            }
+        }
+        if mode.root_evidence().is_some()
             && (!self.config().await.ephemeral
                 || matches!(self.session_source(), SessionSource::SubAgent(_)))
         {
@@ -1270,14 +1296,8 @@ impl CodexThread {
             ));
         }
         let history = self.session.clone_history().await;
-        crate::guardian::review_tool_call(
-            &self.session,
-            history,
-            tool_call,
-            root_evidence,
-            cancellation,
-        )
-        .await
+        crate::guardian::review_tool_call(&self.session, history, tool_call, mode, cancellation)
+            .await
     }
 
     /// Inject raw Responses items. Plaintext agent-mail batches in a native MAv2
@@ -1304,7 +1324,8 @@ impl CodexThread {
                     self.selected_model_info().await.as_ref(),
                     &config,
                 ),
-            } == MultiAgentVersion::V2
+            }
+            .uses_v2_runtime()
         {
             // Keep capacity eviction out between individual submissions. Each
             // submission retains its own pin through dispatch after this batch returns.
@@ -1326,8 +1347,8 @@ impl CodexThread {
         self.inject_response_items_with_retention(items).await
     }
 
-    /// Inject Responses items with persisted retention policies. Ordinary native-root
-    /// agent mail can wake through the mailbox scheduler after the durable checkpoint.
+    /// Inject Responses items with persisted retention policies. After the durable checkpoint,
+    /// plaintext mail can wake native roots and hosted roots parked in durable sleep.
     pub async fn inject_response_items_with_retention(
         &self,
         items: Vec<impl Into<InjectedResponseItem>>,
@@ -1408,7 +1429,7 @@ impl CodexThread {
         Ok(self
             .session
             .inject_client_response_items(items, &turn_context)
-            .await)
+            .await?)
     }
 
     pub fn rollout_path(&self) -> Option<PathBuf> {
@@ -1550,6 +1571,11 @@ impl CodexThread {
         self.session.resume_config_snapshot().await
     }
 
+    /// Fail a pending command prompt when the client could not provide a decision.
+    pub async fn fail_exec_approval(&self, approval_id: &str, turn_id: &str) {
+        self.session.fail_exec_approval(approval_id, turn_id).await;
+    }
+
     /// Returns the active turn's reviewer, including live updates, or the thread default.
     pub async fn approvals_reviewer_for_turn(&self, turn_id: &str) -> ApprovalsReviewer {
         if let Some((turn, settings, _, _)) = self
@@ -1658,8 +1684,14 @@ impl CodexThread {
         (Arc::new(mcp_config), runtime_context)
     }
 
+    /// Returns the selected version, or V2 when configuration enables its runtime
+    /// and the first turn has yet to select a tool version.
     pub fn multi_agent_version(&self) -> Option<MultiAgentVersion> {
-        self.session.multi_agent_version()
+        self.session.multi_agent_version().or_else(|| {
+            self.session
+                .enabled(Feature::MultiAgentV2)
+                .then_some(MultiAgentVersion::V2)
+        })
     }
 
     /// Shares an immutable view of the live parent model context and retained host facts.
@@ -1887,6 +1919,15 @@ impl CodexThread {
         meta: Option<serde_json::Value>,
     ) -> anyhow::Result<CallToolResult> {
         self.session.refresh_mcp_if_dirty().await;
+        if crate::search_mcp::can_route_to_web_run(
+            server,
+            tool,
+            meta.as_ref()
+                .and_then(serde_json::Value::as_object)
+                .and_then(crate::search_mcp::request_resource_uri),
+        ) {
+            crate::search_mcp::check_raw_web_run(&self.session).await?;
+        }
         self.session
             .services
             .mcp_runtime
