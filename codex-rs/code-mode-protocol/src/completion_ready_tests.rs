@@ -12,6 +12,7 @@ fn old_wire_shapes_opt_out_of_completion() {
             session_id: "s".to_string(),
             output_truncation: None,
             supports_catalog_revision: false,
+            supports_tool_catalog_signature: false,
             completion_ready: false,
         }
     );
@@ -42,6 +43,7 @@ fn upstream_truncation_and_callback_capacity_do_not_opt_in_to_completion() {
             session_id: "s".to_string(),
             output_truncation: Some(grpc::OutputTruncation::Server.into()),
             supports_catalog_revision: false,
+            supports_tool_catalog_signature: false,
             completion_ready: false,
         }
     );
