@@ -1,9 +1,13 @@
 //! Lay out prepared text, rows, and columns within a terminal viewport.
 
+mod constraints;
 mod flex;
 mod prepare;
 mod text;
 
+use self::constraints::Constraints;
+use self::constraints::Height;
+use self::constraints::LayoutPass;
 use self::prepare::NodeKind;
 use self::prepare::PreparedNode;
 use self::text::Chunk;
@@ -20,7 +24,9 @@ use ratatui::layout::Rect;
 use ratatui::layout::Size;
 use ratatui::style::Modifier;
 use ratatui::style::Style;
+use std::borrow::Cow;
 use syntect::highlighting::Theme;
+use unicode_segmentation::UnicodeSegmentation;
 use vtparse::CollectingVTActor;
 use vtparse::VTAction;
 use vtparse::VTParser;
@@ -77,6 +83,9 @@ impl PreparedUiTree {
 #[derive(Clone, Copy)]
 enum Fragment<'a> {
     Text(&'a [Chunk], usize),
+    /// An outside marker is positioned by the nearest list.
+    ListMarker(&'a str, &'a Paint),
+    MarkerCell(&'a str, &'a Paint, &'a Paint),
     Padding(usize, &'a Paint),
     Gap(usize, &'a Paint),
     /// The visible background of a flex item counts even on an otherwise blank line.
@@ -93,16 +102,20 @@ impl<'a> Fragment<'a> {
             | Self::Padding(width, _)
             | Self::Gap(width, _)
             | Self::Background(width, _) => width,
-            Self::BlankLine => 0,
-            Self::Ellipsis(_) => 1,
+            Self::ListMarker(..) | Self::BlankLine => 0,
+            Self::MarkerCell(..) | Self::Ellipsis(_) => 1,
         }
+    }
+
+    fn occupies_line(self) -> bool {
+        self.width() > 0 || matches!(self, Self::ListMarker(..))
     }
 
     fn has_content(self) -> bool {
         self.width() > 0
             && !matches!(
                 self,
-                Self::Padding(..) | Self::Gap(..) | Self::Background(..)
+                Self::Padding(..) | Self::Gap(..) | Self::Background(..) | Self::MarkerCell(..)
             )
     }
 
@@ -117,7 +130,9 @@ impl<'a> Fragment<'a> {
             Self::Padding(_, paint) => Self::Padding(limit, paint),
             Self::Gap(_, paint) => Self::Gap(limit, paint),
             Self::Background(_, paint) => Self::Background(limit, paint),
-            Self::Ellipsis(_) | Self::BlankLine => Self::BlankLine,
+            Self::MarkerCell(..) | Self::ListMarker(..) | Self::Ellipsis(_) | Self::BlankLine => {
+                Self::BlankLine
+            }
         }
     }
 
@@ -125,19 +140,39 @@ impl<'a> Fragment<'a> {
         self,
         limit: usize,
         cut: text::Cut,
-        mut draw: impl FnMut(usize, &str, usize, &'a Paint),
+        mut draw: impl FnMut(usize, &str, usize, Cow<'a, Paint>),
     ) -> usize {
         match self {
             Self::Ellipsis(paint) => {
                 if limit > 0 {
-                    draw(0, "…", 1, paint);
+                    draw(0, "…", 1, Cow::Borrowed(paint));
                     1
                 } else {
                     0
                 }
             }
-            Self::Text(chunks, width) => visit_chunks(chunks, limit.min(width), cut, draw),
-            Self::BlankLine => 0,
+            Self::MarkerCell(glyph, paint, surface) => {
+                if limit == 0 {
+                    return 0;
+                }
+                draw(
+                    0,
+                    glyph,
+                    1,
+                    Cow::Owned(Paint {
+                        background: surface.background,
+                        inline_code: surface.inline_code,
+                        ..paint.clone()
+                    }),
+                );
+                1
+            }
+            Self::Text(chunks, width) => {
+                visit_chunks(chunks, limit.min(width), cut, |x, text, cells, paint| {
+                    draw(x, text, cells, Cow::Borrowed(paint))
+                })
+            }
+            Self::ListMarker(..) | Self::BlankLine => 0,
             Self::Padding(width, paint)
             | Self::Gap(width, paint)
             | Self::Background(width, paint) => {
@@ -145,9 +180,39 @@ impl<'a> Fragment<'a> {
                 let end = width.min(limit);
                 for start in (0..end).step_by(SPACES.len()) {
                     let n = (end - start).min(SPACES.len());
-                    draw(start, &SPACES[..n], n, paint);
+                    draw(start, &SPACES[..n], n, Cow::Borrowed(paint));
                 }
                 end
+            }
+        }
+    }
+}
+
+/// Reclaim the marker lane from a list indent, flex gap or alignment padding.
+/// Preserve preceding text when the browser would paint over it.
+fn place_marker<'a>(line: &mut Vec<Fragment<'a>>, label: &'a str, paint: &'a Paint) {
+    // Bullets, digits, periods and the separator each occupy a single cell.
+    let mut glyphs = std::iter::once(" ")
+        .chain(label.graphemes(true).rev())
+        .peekable();
+    let mut cells = Vec::new();
+    for i in (0..line.len()).rev() {
+        let surface = match line[i] {
+            Fragment::Background(_, paint)
+            | Fragment::Gap(_, paint)
+            | Fragment::Padding(_, paint)
+            | Fragment::MarkerCell(_, _, paint) => paint,
+            _ => return,
+        };
+        for remaining in (0..line[i].width()).rev() {
+            if let Some(glyph) = glyphs.next() {
+                cells.push(Fragment::MarkerCell(glyph, paint, surface));
+            }
+            if glyphs.peek().is_none() {
+                line[i] = line[i].prefix(remaining, text::Cut::Viewport);
+                line.truncate(i + usize::from(remaining > 0));
+                line.extend(cells.into_iter().rev());
+                return;
             }
         }
     }
@@ -162,44 +227,10 @@ struct Row<'a> {
     content_before_edge: bool,
     width: usize,
     edge: Option<(usize, Fragment<'a>)>,
-    last_paint: Option<&'a Paint>,
+    last_paint: Option<Cow<'a, Paint>>,
 }
 
 type Draw<'a> = dyn FnMut(usize, usize, &str, usize, &Paint) + 'a;
-
-#[derive(Clone, Copy)]
-struct AvailableWidth {
-    cells: usize,
-    // Cells remaining in the viewport after ancestor offsets, before flex sizing.
-    visible: usize,
-    in_aligned_row: bool,
-    // A row used as a flex item has an allocated width, unlike the root viewport.
-    fill_background: bool,
-    height: Height,
-}
-
-#[derive(Clone, Copy)]
-enum Height {
-    // Intrinsic height only. Count gaps arithmetically and skip nested stretch passes.
-    Measure,
-    Grow(usize),
-}
-
-impl Height {
-    fn extra(self) -> usize {
-        match self {
-            Self::Grow(extra) => extra,
-            Self::Measure => 0,
-        }
-    }
-
-    fn with_extra(self, extra: usize) -> Self {
-        match self {
-            Self::Grow(_) => Self::Grow(extra),
-            Self::Measure => Self::Measure,
-        }
-    }
-}
 
 fn layout(root: Option<&PreparedNode>, bounds: Size, mut draw: Option<&mut Draw<'_>>) -> Size {
     let Some(root) = root else {
@@ -211,7 +242,9 @@ fn layout(root: Option<&PreparedNode>, bounds: Size, mut draw: Option<&mut Draw<
         return Size::default();
     }
     let mut rows = Vec::<Row>::new();
-    let available = AvailableWidth {
+    let pass = LayoutPass::default();
+    let available = Constraints {
+        pass: &pass,
         cells: width,
         visible: width,
         in_aligned_row: false,
@@ -244,7 +277,7 @@ fn layout(root: Option<&PreparedNode>, bounds: Size, mut draw: Option<&mut Draw<
                         usize::MAX,
                         text::Cut::Viewport,
                         |offset, text, cells, paint| {
-                            draw(y, start + offset, text, cells, paint);
+                            draw(y, start + offset, text, cells, &paint);
                             row.last_paint = Some(paint);
                         },
                     );
@@ -275,14 +308,14 @@ fn layout(root: Option<&PreparedNode>, bounds: Size, mut draw: Option<&mut Draw<
             end = start
                 + edge.visit(limit, cut, |offset, text, cells, paint| {
                     if let Some(draw) = draw.as_deref_mut() {
-                        draw(y, start + offset, text, cells, paint);
+                        draw(y, start + offset, text, cells, &paint);
                     }
                     last_paint = Some(paint);
                 });
         }
         if clipped {
             if let Some(draw) = draw.as_deref_mut() {
-                let mut paint = last_paint.cloned().unwrap_or_default();
+                let mut paint = last_paint.map(Cow::into_owned).unwrap_or_default();
                 paint.href = None;
                 draw(y, end, "…", 1, &paint);
             }
@@ -297,7 +330,7 @@ fn layout(root: Option<&PreparedNode>, bounds: Size, mut draw: Option<&mut Draw<
 // overflow marker. Defer the suffix starting at that padding until we see the next line.
 fn layout_visible<'a>(
     root: &'a PreparedNode,
-    width: AvailableWidth,
+    width: Constraints<'_>,
     height: usize,
     marker: Option<&'a Paint>,
     visit: &mut Visit<'a, '_>,
@@ -357,12 +390,84 @@ fn layout_visible<'a>(
 
 fn layout_node<'a>(
     node: &'a PreparedNode,
-    width: AvailableWidth,
+    width: Constraints<'_>,
     limit: usize,
     visit: &mut Visit<'a, '_>,
 ) -> usize {
+    if matches!(width.height, Height::Measure) {
+        return width.pass.measure(node, width, limit, || {
+            layout_uncached(node, width, limit, &mut |_, _| {})
+        });
+    }
+    layout_uncached(node, width, limit, visit)
+}
+
+fn layout_uncached<'a>(
+    node: &'a PreparedNode,
+    width: Constraints<'_>,
+    limit: usize,
+    visit: &mut Visit<'a, '_>,
+) -> usize {
+    #[cfg(test)]
+    constraints::record_visit();
     match &node.kind {
         NodeKind::Empty | NodeKind::Spacer => 0,
+        NodeKind::ListItem {
+            prefix,
+            body,
+            paint,
+        } => {
+            if !prefix.is_empty() {
+                visit(0, Fragment::ListMarker(prefix, paint));
+            }
+            layout_node(body, width, limit, visit).max(usize::from(!prefix.is_empty()))
+        }
+        NodeKind::List {
+            indent,
+            body,
+            paint,
+        } => {
+            let content = Constraints {
+                cells: width.cells.saturating_sub(*indent),
+                visible: width.visible.saturating_sub(*indent),
+                ..width
+            };
+            if matches!(width.height, Height::Measure) || *indent == 0 {
+                return layout_node(body, content, limit, visit);
+            }
+            // Position outside markers in the free cells immediately before
+            // each label, including labels placed side by side in a row.
+            let mut lines = Vec::new();
+            let total = layout_node(body, content, limit, &mut |y, part| {
+                if y >= lines.len() {
+                    lines.resize_with(y + 1, Vec::new);
+                }
+                if !part.occupies_line() {
+                    return;
+                }
+                let line = &mut lines[y];
+                if line.is_empty() {
+                    line.push(Fragment::Gap(*indent, paint));
+                }
+                if let Fragment::ListMarker(label, paint) = part {
+                    place_marker(line, label, paint);
+                } else {
+                    line.push(part);
+                }
+            });
+            for (y, mut line) in lines.into_iter().enumerate() {
+                if matches!(line.last(), Some(Fragment::MarkerCell(" ", ..))) {
+                    line.pop();
+                }
+                if line.is_empty() {
+                    visit(y, Fragment::BlankLine);
+                }
+                for part in line {
+                    visit(y, part);
+                }
+            }
+            total
+        }
         NodeKind::Clamped {
             content,
             max_lines,
@@ -439,3 +544,6 @@ impl TextProps {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) use constraints::counted as counted_layout;

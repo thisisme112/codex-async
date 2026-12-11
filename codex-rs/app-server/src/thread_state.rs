@@ -1,6 +1,8 @@
-use crate::bespoke_event_handling::CommandExecutionCompletionItem;
+use crate::outgoing_message::ClientRequestResult;
 use crate::outgoing_message::ConnectionId;
 use crate::outgoing_message::ConnectionRequestId;
+use crate::outgoing_message::ThreadScopedOutgoingMessageSender;
+use crate::thread_status::ThreadWatchActiveGuard;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::ThreadGoal;
 use codex_app_server_protocol::ThreadHistoryBuilder;
@@ -92,11 +94,6 @@ pub(crate) enum ThreadListenerCommand {
     // EmitThreadGoalSnapshot is used to read and emit the latest goal state in the listener order.
     EmitThreadGoalSnapshot {
         state_db: StateDbHandle,
-    },
-    CompleteLateCommandApproval {
-        turn_id: String,
-        item_id: String,
-        completion_item: Box<CommandExecutionCompletionItem>,
     },
     // ResolveServerRequest is used to notify the client that the request has been resolved.
     // It is executed in the thread listener's context to ensure that the resolved notification is ordered with regard to the request itself.
@@ -202,7 +199,7 @@ impl ThreadState {
         (listener_command_rx, self.listener_generation)
     }
 
-    pub(crate) fn clear_listener(&mut self) {
+    pub(crate) fn clear_listener(&mut self) -> WatchRegistration {
         if let Some(cancel_tx) = self.cancel_tx.take() {
             let _ = cancel_tx.send(());
         }
@@ -214,7 +211,7 @@ impl ThreadState {
         self.turn_summaries.clear();
         self.command_start_times.clear();
         self.listener_thread = None;
-        self.watch_registration = WatchRegistration::default();
+        std::mem::take(&mut self.watch_registration)
     }
 
     pub(crate) fn set_experimental_raw_events(&mut self, enabled: bool) {
@@ -339,6 +336,29 @@ impl ThreadState {
     }
 }
 
+pub(crate) async fn finish_prompt(
+    outgoing: &ThreadScopedOutgoingMessageSender,
+    withdrawn: impl Future<Output = ()>,
+    request_id: RequestId,
+    receiver: oneshot::Receiver<ClientRequestResult>,
+    thread_state: &Arc<Mutex<ThreadState>>,
+    guard: ThreadWatchActiveGuard,
+) -> Option<Result<ClientRequestResult, oneshot::error::RecvError>> {
+    let result = tokio::select! {
+        biased;
+        () = withdrawn => {
+            // Retire replay even if the listener went away. A client response
+            // already removes the callback before it reaches the receiver.
+            outgoing.withdraw_prompt(&request_id).await;
+            None
+        }
+        result = receiver => Some(result),
+    };
+    resolve_server_request_on_thread_listener(thread_state, request_id).await;
+    drop(guard);
+    result
+}
+
 pub(crate) async fn resolve_server_request_on_thread_listener(
     thread_state: &Arc<Mutex<ThreadState>>,
     request_id: RequestId,
@@ -377,11 +397,109 @@ mod tests {
     use codex_app_server_protocol::ApprovalsReviewer;
     use codex_app_server_protocol::AskForApproval;
     use codex_app_server_protocol::SandboxPolicy;
+    use codex_file_watcher::FileWatcher;
+    use codex_file_watcher::WatchPath;
     use codex_protocol::config_types::CollaborationMode;
     use codex_protocol::config_types::ModeKind;
     use codex_protocol::config_types::Settings;
     use codex_utils_absolute_path::AbsolutePathBuf;
     use pretty_assertions::assert_eq;
+
+    impl ThreadStateManager {
+        pub(crate) async fn block_connection_registration(&self) -> impl Drop + '_ {
+            self.state.lock().await
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_listeners_before_releasing_watches() {
+        let manager = ThreadStateManager::new();
+        let state = manager.thread_state(ThreadId::new()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let watcher = Arc::new(FileWatcher::new().unwrap());
+        let (subscriber, _events) = watcher.add_subscriber();
+        let (cancel_tx, mut cancel_rx) = oneshot::channel();
+        {
+            let mut state = state.lock().await;
+            state.cancel_tx = Some(cancel_tx);
+            state.watch_registration = subscriber.register_paths(vec![WatchPath {
+                path: dir.path().to_path_buf(),
+                recursive: true,
+            }]);
+        }
+
+        let registrations = manager.clear_all_listeners().await;
+        assert_eq!(cancel_rx.try_recv(), Ok(()));
+        assert!(registrations[0].registration_succeeded());
+    }
+
+    #[tokio::test]
+    async fn withdrawn_prompt_leaves_replay_before_listener_acknowledges() {
+        use crate::outgoing_message::OutgoingMessageSender;
+        use crate::thread_status::ThreadWatchManager;
+        use codex_app_server_protocol::ServerRequestPayload;
+        use codex_app_server_protocol::ToolRequestUserInputParams;
+
+        let thread_id = ThreadId::new();
+        let (tx, mut wire) = mpsc::channel(4);
+        let outgoing = Arc::new(OutgoingMessageSender::new(
+            tx,
+            codex_analytics::AnalyticsEventsClient::disabled(),
+        ));
+        let connection = ConnectionId(1);
+        outgoing.enable_human_approval_connection(connection).await;
+        let scoped =
+            ThreadScopedOutgoingMessageSender::new(outgoing.clone(), vec![connection], thread_id);
+        let (id, receiver) = scoped
+            .send_request(ServerRequestPayload::ToolRequestUserInput(
+                ToolRequestUserInputParams {
+                    thread_id: thread_id.to_string(),
+                    turn_id: "t".into(),
+                    item_id: "q".into(),
+                    questions: vec![],
+                    is_blocking: true,
+                    auto_resolution_ms: None,
+                },
+            ))
+            .await;
+        wire.try_recv().unwrap();
+        let (commands, mut listener) = mpsc::unbounded_channel();
+        let state = Arc::new(Mutex::new(ThreadState {
+            listener_command_tx: Some(commands),
+            ..Default::default()
+        }));
+        let watch = ThreadWatchManager::new();
+        let guard = watch
+            .note_user_input_requested(&thread_id.to_string())
+            .await;
+        // Simulate Core announcing withdrawal. Drive the listener one command
+        // at a time so no client response or scheduler timing is required.
+        let mut finish = Box::pin(finish_prompt(
+            &scoped,
+            std::future::ready(()),
+            id.clone(),
+            receiver,
+            &state,
+            guard,
+        ));
+        assert!(futures::poll!(&mut finish).is_pending());
+        let ThreadListenerCommand::ResolveServerRequest {
+            request_id,
+            completion_tx,
+        } = listener.try_recv().unwrap()
+        else {
+            panic!("expected resolution")
+        };
+        assert_eq!(request_id, id);
+        assert!(
+            outgoing
+                .pending_requests_for_thread(thread_id)
+                .await
+                .is_empty()
+        );
+        completion_tx.send(()).unwrap();
+        assert!(finish.await.is_none());
+    }
 
     #[test]
     fn note_thread_settings_reports_only_effective_changes() {
@@ -719,7 +837,7 @@ impl ThreadStateManager {
         true
     }
 
-    pub(crate) async fn clear_all_listeners(&self) {
+    pub(crate) async fn clear_all_listeners(&self) -> Vec<WatchRegistration> {
         let thread_states = {
             let state = self.state.lock().await;
             state
@@ -729,6 +847,7 @@ impl ThreadStateManager {
                 .collect::<Vec<_>>()
         };
 
+        let mut registrations = Vec::with_capacity(thread_states.len());
         for (thread_id, thread_state) in thread_states {
             self.unregister_listener_command_tx(thread_id);
             let mut thread_state = thread_state.lock().await;
@@ -739,8 +858,9 @@ impl ThreadStateManager {
                 had_active_turn = thread_state.active_turn_id().is_some(),
                 "clearing thread listener during app-server shutdown"
             );
-            thread_state.clear_listener();
+            registrations.push(thread_state.clear_listener());
         }
+        registrations
     }
 
     pub(crate) async fn begin_resume_replay(

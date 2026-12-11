@@ -15,8 +15,8 @@ use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 
-use super::mention_usage::MentionUsage;
 use super::picker_rows::render_rows_single_line;
+use super::picker_usage::SelectionHistory;
 use super::popup_consts::MAX_POPUP_ROWS;
 use super::scroll_state::ScrollState;
 use super::selection_popup_common::GenericDisplayRow;
@@ -25,7 +25,7 @@ use crate::text_formatting::truncate_text;
 use codex_utils_fuzzy_match::fold_for_match;
 use codex_utils_fuzzy_match::fuzzy_match;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct MentionItem {
     pub(crate) display_name: String,
     pub(crate) description: Option<String>,
@@ -34,6 +34,26 @@ pub(crate) struct MentionItem {
     pub(crate) path: Option<String>,
     pub(crate) category_tag: Option<String>,
     pub(crate) sort_rank: u8,
+}
+
+impl From<&codex_core_plugins::remote::AccountSkill> for MentionItem {
+    fn from(skill: &codex_core_plugins::remote::AccountSkill) -> Self {
+        let name = &skill.name;
+        let alias = crate::mention_codec::cloud_skill_mention_name(name);
+        let (search_terms, category_tag) = match &skill.plugin_name {
+            Some(plugin) => (vec![alias.clone(), plugin.clone()], format!("[{plugin}]")),
+            None => (vec![name.clone()], "[Cloud skill]".to_string()),
+        };
+        MentionItem {
+            display_name: name.clone(),
+            description: skill.description.clone(),
+            insert_text: format!("${alias}"),
+            search_terms,
+            path: Some(skill.uri.clone()),
+            category_tag: Some(category_tag),
+            sort_rank: 1,
+        }
+    }
 }
 
 /// The best fuzzy match for a mention and the display-name positions that can be highlighted.
@@ -110,7 +130,7 @@ impl SkillPopup {
         }
     }
 
-    pub(super) fn with_frequencies(mut self, usage: &MentionUsage) -> Self {
+    pub(super) fn with_frequencies(mut self, usage: &SelectionHistory) -> Self {
         if let Some(home) = usage.codex_home() {
             let root = home.join(PLUGINS_CACHE_DIR);
             // Skill discovery returns canonical paths rendered for the app server API.
@@ -154,7 +174,19 @@ impl SkillPopup {
     }
 
     pub(crate) fn set_mentions(&mut self, mentions: Vec<MentionItem>) {
+        if self.mentions == mentions {
+            return;
+        }
+        let selected = self.selected_mention().and_then(|item| item.path.clone());
         self.mentions = mentions;
+        if let Some(path) = selected
+            && let Some(index) = self
+                .filtered_items()
+                .iter()
+                .position(|&i| self.mentions[i].path.as_ref() == Some(&path))
+        {
+            self.state.selected_idx = Some(index);
+        }
         self.clamp_selection();
     }
 
@@ -396,12 +428,13 @@ mod tests {
 
     #[test]
     fn scrolling_mentions_shifts_rendered_window_snapshot() {
-        let mut popup = SkillPopup::new((0..(MAX_POPUP_ROWS + 2)).map(mention_item).collect());
+        let mut popup = SkillPopup::new((1..(MAX_POPUP_ROWS + 2)).map(mention_item).collect());
 
-        for _ in 0..=MAX_POPUP_ROWS {
+        for _ in 0..MAX_POPUP_ROWS {
             popup.move_down();
         }
 
+        popup.set_mentions((0..(MAX_POPUP_ROWS + 2)).map(mention_item).collect());
         insta::assert_snapshot!("skill_popup_scrolled", render_popup(&popup, /*width*/ 72));
     }
 
